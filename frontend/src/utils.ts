@@ -45,6 +45,30 @@ export function nextDayISO(day: string) {
     new Date(isoShanghai(day)).getTime() + 86400000,
   ).toISOString();
 }
+const dayMs = 86_400_000;
+function moveToWeekThursday(date: Date) {
+  const mondayOffset = (date.getUTCDay() + 6) % 7;
+  date.setUTCDate(date.getUTCDate() + 3 - mondayOffset);
+}
+export function isoWeekForDay(day: string) {
+  const thursday = new Date(`${day}T00:00:00Z`);
+  moveToWeekThursday(thursday);
+  const year = thursday.toISOString().slice(0, 4);
+  const yearStart = Date.parse(`${year}-01-01T00:00:00Z`);
+  const week = Math.floor((thursday.getTime() - yearStart) / (7 * dayMs)) + 1;
+  return `${year}-W${String(week).padStart(2, "0")}`;
+}
+export function dayForIsoWeek(value: string) {
+  const parts = /^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$/.exec(value);
+  if (!parts || parts[1] === "0000") return null;
+  const [, year, week] = parts;
+  // The Thursday of ISO week 1 is in the same week as January 4.
+  const thursday = new Date(`${year}-01-04T00:00:00Z`);
+  moveToWeekThursday(thursday);
+  thursday.setUTCDate(thursday.getUTCDate() + 7 * (Number(week) - 1));
+  const day = thursday.toISOString().slice(0, 10);
+  return day.startsWith(`${year}-`) ? day : null;
+}
 export const recordDate = (value: string) => shanghaiDay(new Date(value));
 export const canManage = (book: Book | undefined, userId: string) =>
   Boolean(book && book.ownerId === userId);

@@ -4,6 +4,8 @@ import {
   canManage,
   categoryColor,
   isoShanghai,
+  isoWeekForDay,
+  dayForIsoWeek,
   localDateTime,
   money,
   nextDayISO,
@@ -33,6 +35,18 @@ describe("Shanghai dates independent of device timezone", () => {
     const date = new Date("2026-11-15T18:05:00Z");
     expect(shanghaiDay(date)).toBe("2026-11-16");
     expect(localDateTime(date)).toBe("2026-11-16T02:05");
+  });
+});
+describe("ISO week selection", () => {
+  it("handles weeks that cross calendar years", () => {
+    expect(isoWeekForDay("2025-12-29")).toBe("2026-W01");
+    expect(dayForIsoWeek("2026-W01")).toBe("2026-01-01");
+    expect(isoWeekForDay("2027-01-03")).toBe("2026-W53");
+    expect(dayForIsoWeek("2026-W53")).toBe("2026-12-31");
+  });
+  it("rejects nonexistent weeks", () => {
+    expect(dayForIsoWeek("2025-W53")).toBeNull();
+    expect(dayForIsoWeek("2026-W00")).toBeNull();
   });
 });
 describe("category colours", () => {

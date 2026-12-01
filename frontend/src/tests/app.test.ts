@@ -79,6 +79,12 @@ function setup(authenticated = true) {
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
+async function openCreateRecord(app: VueWrapper) {
+  await app.findAll("button").find((button) => button.text() === "记一笔")!.trigger("click");
+  await flushPromises();
+  return app.get('[role="dialog"]');
+}
+
 afterEach(() => {
   wrapper?.unmount();
   wrapper = undefined;
@@ -183,6 +189,100 @@ describe("application integrated API flows", () => {
       if (fails) expect(wrapper.text()).toContain("顺序保存失败");
     },
   );
+  it("selects analysis months and ISO weeks without asking for a day", async () => {
+    const transport = setup();
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.findAll("button").find((button) => button.text() === "收支分析")!.trigger("click");
+    const latestAnalysisParams = () => {
+      const calls = transport.mock.calls.filter(([path]) => path.includes("/analysis?"));
+      const path = calls[calls.length - 1][0];
+      return new URL(path, "https://example.test").searchParams;
+    };
+    const toolbar = wrapper.get(".period-toolbar");
+    const selectPeriod = (label: string) =>
+      toolbar.findAll("button").find((button) => button.text() === label)!.trigger("click");
+    expect(toolbar.find('input[type="date"]').exists()).toBe(false);
+    await toolbar.get('input[type="month"]').setValue("2025-12");
+    expect(Object.fromEntries(latestAnalysisParams())).toMatchObject({
+      period: "month",
+      date: "2025-12-01",
+    });
+    await selectPeriod("周");
+    await toolbar.get('input[type="week"]').setValue("2026-W01");
+    expect(Object.fromEntries(latestAnalysisParams())).toMatchObject({
+      period: "week",
+      date: "2026-01-01",
+    });
+    await selectPeriod("年");
+    const month = toolbar.get('input[type="month"]');
+    expect((month.element as HTMLInputElement).value).toBe("2026-01");
+    expect(latestAnalysisParams().get("period")).toBe("year");
+  });
+  it("opens scoped expense details and sorts amounts across response pages and books", async () => {
+    const transport = setup();
+    const base = transport.getMockImplementation()!;
+    const second = { ...book, id: "b2", name: "旅行账本", type: "personal" };
+    const category = { category: "餐饮美食", amountCents: 14000, count: 102,
+      subcategories: [{ name: "早餐", amountCents: 14000, count: 102 }] };
+    const payload = { ...analysis, expenseCents: category.amountCents, categories: [category] };
+    const entry = (id: string, bookId: string, amountCents: number) => ({
+      id, bookId, amountCents, createdBy: user.id, category: category.category,
+      subcategory: "早餐", occurredAt: "2026-11-15T23:00:00Z", paymentSource: "微信", note: id,
+    });
+    const json = (data: unknown) => new Response(JSON.stringify({ data }));
+    transport.mockImplementation(async (path, init) => {
+      const url = new URL(path, "https://example.test");
+      const params = url.searchParams;
+      if (path === "/api/books") return json([book, second]);
+      if (url.pathname === "/api/analysis") return json({ ...payload, books: [
+        { bookId: book.id, name: book.name, expenseCents: 8000 },
+        { bookId: second.id, name: second.name, expenseCents: 6000 },
+        { bookId: "empty", name: "无支出账本", expenseCents: 0 },
+      ] });
+      if (url.pathname.endsWith("/analysis")) return json(payload);
+      if (url.pathname.endsWith("/records")) {
+        if (!params.has("category")) return json({ items: [], total: 0, page: 1, pageSize: 20,
+          authors: [{ id: user.id, name: user.name }, { id: "u2", name: "家人" }] });
+        if (params.has("subcategory")) return json({ items: [entry("早餐记录", "b1", 300)], total: 1, page: 1, pageSize: 100 });
+        if (url.pathname === "/api/books/b2/records") return json({ items: [entry("旅行用餐", "b2", 6000)], total: 1, page: 1, pageSize: 100 });
+        return params.get("page") === "1"
+          ? json({ items: Array.from({ length: 100 }, (_, i) => entry(`较小支出${i}`, "b1", i + 1)), total: 101, page: 1, pageSize: 100 })
+          : json({ items: [entry("最高支出", "b1", 8000)], total: 101, page: 2, pageSize: 100 });
+      }
+      return base(path, init);
+    });
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.findAll("button").find((button) => button.text() === "收支分析")!.trigger("click");
+    await wrapper.get('select[aria-label="按记录人筛选"]').setValue("u2");
+    await flushPromises();
+    await wrapper.get('[aria-label="查看餐饮美食 · 早餐支出明细"]').trigger("click");
+    await flushPromises();
+    let dialog = wrapper.get('[role="dialog"]');
+    const detailRequests = () => transport.mock.calls.map(([path]) => new URL(path, "https://example.test"))
+      .filter((url) => url.pathname.endsWith("/records") && url.searchParams.has("category"));
+    expect(dialog.text()).toContain("早餐记录");
+    expect(Object.fromEntries(detailRequests()[0].searchParams)).toMatchObject({
+      from: analysis.from, to: analysis.to, type: "expense", category: "餐饮美食", subcategory: "早餐", createdBy: "u2",
+    });
+    await dialog.get('[aria-label="关闭弹窗"]').trigger("click");
+    await wrapper.findAll("button").find((button) => button.text() === "全部账本")!.trigger("click");
+    await flushPromises();
+    await wrapper.get('[aria-label="查看餐饮美食支出明细"]').trigger("click");
+    await flushPromises();
+    dialog = wrapper.get('[role="dialog"]');
+    const amounts = () => dialog.findAll(".expense-detail-amount").map((amount) => amount.text());
+    expect(amounts().slice(0, 3)).toEqual(["¥80.00", "¥60.00", "¥1.00"]);
+    expect(dialog.text()).toContain("旅行账本");
+    expect(amounts()).toHaveLength(20);
+    await dialog.get(".detail-more").trigger("click");
+    expect(amounts()).toHaveLength(40);
+    const requests = detailRequests().slice(1);
+    expect(requests).toHaveLength(3);
+    expect(requests.every((url) => url.searchParams.get("createdBy") === user.id)).toBe(true);
+    expect(requests.some((url) => url.pathname === "/api/books/b1/records" && url.searchParams.get("page") === "2")).toBe(true);
+  });
   it("creates a real API record with exact integer cents and Shanghai timestamp", async () => {
     const fetch = setup();
     wrapper = mount(App, { attachTo: document.body });
@@ -209,6 +309,102 @@ describe("application integrated API flows", () => {
       type: "expense",
     });
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+  });
+  it("restores locally cached fields after closing the dialog and reopening the page", async () => {
+    const transport = setup();
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    let dialog = await openCreateRecord(wrapper);
+    const callsBeforeTyping = transport.mock.calls.length;
+    await dialog.get(".record-type button:nth-child(2)").trigger("click");
+    const fields = {
+      'input[aria-label="金额（元）"]': "23.50",
+      'input[placeholder="选择或输入大分类"]': "稿费收入",
+      'input[placeholder="请选择或添加小分类"]': "插画",
+      'input[placeholder="选择或输入支付方式"]': "银行卡",
+      'input[type="date"]': "2026-11-20",
+      textarea: "第一笔稿费",
+    };
+    for (const [selector, value] of Object.entries(fields))
+      await dialog.get(selector).setValue(value);
+    expect(transport.mock.calls).toHaveLength(callsBeforeTyping);
+    await dialog.get('[aria-label="关闭弹窗"]').trigger("click");
+    dialog = await openCreateRecord(wrapper);
+    expect(dialog.text()).not.toContain("草稿");
+    expect((dialog.get("textarea").element as HTMLTextAreaElement).value).toBe("第一笔稿费");
+    expect(transport.mock.calls.some(([, init]) => init.method === "POST")).toBe(false);
+
+    wrapper.unmount();
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    dialog = await openCreateRecord(wrapper);
+    expect(dialog.get(".record-type button.active").text()).toBe("收入");
+    for (const [selector, value] of Object.entries(fields))
+      expect((dialog.get(selector).element as HTMLInputElement).value).toBe(value);
+  });
+  it("keeps cached input after a failed submission and clears it after a successful retry", async () => {
+    const transport = setup();
+    const base = transport.getMockImplementation()!;
+    let rejectRecord = true;
+    transport.mockImplementation(async (path, init) =>
+      path === "/api/books/b1/records" && init.method === "POST" && rejectRecord
+        ? new Response(JSON.stringify({ error: { code: "SAVE_FAILED", message: "保存失败" } }), { status: 500 })
+        : base(path, init),
+    );
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    let dialog = await openCreateRecord(wrapper);
+    const amount = '[aria-label="金额（元）"]';
+    await dialog.get(amount).setValue("12.34");
+    await dialog.get("form").trigger("submit");
+    await flushPromises();
+    expect(dialog.get('[role="alert"]').text()).toBe("保存失败");
+    await dialog.get('[aria-label="关闭弹窗"]').trigger("click");
+    dialog = await openCreateRecord(wrapper);
+    expect((dialog.get(amount).element as HTMLInputElement).value).toBe("12.34");
+
+    rejectRecord = false;
+    await dialog.get("form").trigger("submit");
+    await flushPromises();
+    dialog = await openCreateRecord(wrapper);
+    expect((dialog.get(amount).element as HTMLInputElement).value).toBe("");
+  });
+  it("isolates cached form input by book and account", async () => {
+    const transport = setup();
+    const base = transport.getMockImplementation()!;
+    const second = { ...book, id: "b2", name: "另一个账本" };
+    let account = user;
+    transport.mockImplementation(async (path, init) => {
+      if (path === "/api/books") return new Response(JSON.stringify({ data: [book, second] }));
+      if (path === "/api/auth/me") return new Response(JSON.stringify({ data: account }));
+      return base(path, init);
+    });
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    let dialog = await openCreateRecord(wrapper);
+    const amount = '[aria-label="金额（元）"]';
+    await dialog.get(amount).setValue("8");
+    await dialog.get('[aria-label="关闭弹窗"]').trigger("click");
+    await wrapper.findAll('.book-list [role="option"]')[1].trigger("click");
+    dialog = await openCreateRecord(wrapper);
+    expect((dialog.get(amount).element as HTMLInputElement).value).toBe("");
+    await dialog.get('[aria-label="关闭弹窗"]').trigger("click");
+    await wrapper.findAll('.book-list [role="option"]')[0].trigger("click");
+    dialog = await openCreateRecord(wrapper);
+    expect((dialog.get(amount).element as HTMLInputElement).value).toBe("8");
+
+    wrapper.unmount();
+    account = { ...user, id: "u2" };
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    dialog = await openCreateRecord(wrapper);
+    expect((dialog.get(amount).element as HTMLInputElement).value).toBe("");
+    wrapper.unmount();
+    account = user;
+    wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    dialog = await openCreateRecord(wrapper);
+    expect((dialog.get(amount).element as HTMLInputElement).value).toBe("8");
   });
   it("defaults a new record to the last recorded day, then to today", async () => {
     const transport = setup();

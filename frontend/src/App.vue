@@ -45,6 +45,8 @@ import {
   money,
   toCents,
   shanghaiDay,
+  isoWeekForDay,
+  dayForIsoWeek,
   isoShanghai,
   nextDayISO,
   recordDate,
@@ -63,7 +65,14 @@ import { type OptionIconKind } from "./optionIcons";
 import BookSwitcher from "./components/BookSwitcher.vue";
 import DataTransfer from "./components/DataTransfer.vue";
 import ShareBookDialog from "./components/ShareBookDialog.vue";
+import ExpenseDetailsDialog from "./components/ExpenseDetailsDialog.vue";
 import OptionManager from "./components/OptionManager.vue";
+import {
+  readRecordFormCache,
+  recordFormCacheKey,
+  writeRecordFormCache,
+  type RecordForm,
+} from "./recordFormCache";
 const shareDialogBookId = ref("");
 const transferMode = ref<"" | "import" | "export">("");
 async function importedRecords(id: string, count: number) {
@@ -122,6 +131,22 @@ const records = ref<RecordPage>({ items: [], total: 0, page: 1, pageSize: 20 }),
   memberFilter = ref(""),
   lastRecordedDay = ref(""),
   analysisScope = ref<"book" | "all">("book");
+const selectedExpense = ref<{
+  category: string;
+  subcategory?: string;
+  amountCents: number;
+  count: number;
+} | null>(null);
+const expenseDetailBooks = computed(() =>
+  analysisScope.value === "all"
+    ? (analysis.value?.books ?? [])
+        .filter((book) => book.expenseCents > 0)
+        .map(({ bookId, name }) => ({ id: bookId, name }))
+    : activeBook.value ? [activeBook.value] : [],
+);
+watch([analysis, view, bookId, () => user.value?.id], () => {
+  selectedExpense.value = null;
+});
 const loadingRecords = ref(false),
   loadingAnalysis = ref(false),
   recordsError = ref(""),
@@ -129,6 +154,23 @@ const loadingRecords = ref(false),
 const period = ref("month"),
   analysisDate = ref(shanghaiDay()),
   page = ref(1);
+const analysisPickerType = computed(() => period.value === "week" ? "week" : "month");
+const analysisPickerValue = computed(() =>
+  analysisPickerType.value === "week"
+    ? isoWeekForDay(analysisDate.value)
+    : analysisDate.value.slice(0, 7),
+);
+function selectAnalysisPeriod(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const { value } = input;
+  const day = analysisPickerType.value === "week"
+    ? dayForIsoWeek(value)
+    : /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(value)
+      ? `${value}-01`
+      : null;
+  if (day) analysisDate.value = day;
+  else input.value = analysisPickerValue.value;
+}
 const filter = ref({
     type: "",
     category: "",
@@ -146,7 +188,7 @@ const modal = ref<"" | "book" | "record" | "confirm">(""),
   bookEditing = ref(false),
   bookForm = ref({ name: "", type: "personal" });
 const editingRecord = ref<LedgerRecord | null>(null);
-const recordForm = ref({
+const recordForm = ref<RecordForm>({
   type: "expense",
   amount: "",
   category: "餐饮美食",
@@ -155,6 +197,38 @@ const recordForm = ref({
   note: "",
   paymentSource: "微信",
 });
+const recordCacheScope = computed(() => {
+  const account = user.value;
+  const book = activeBook.value;
+  return account && book && !readOnlyBook.value
+    ? recordFormCacheKey(account.id, book.id)
+    : null;
+});
+let openRecordCacheKey: string | null = null;
+let hasRecordInput = false;
+let allowDefaultSubcategory = false;
+let fillingDefaultSubcategory = false;
+watch(
+  recordCacheScope,
+  () => {
+    if (modal.value === "record") modal.value = "";
+  },
+  { flush: "sync" },
+);
+watch(
+  recordForm,
+  (form) => {
+    if (
+      modal.value !== "record" ||
+      !openRecordCacheKey ||
+      openRecordCacheKey !== recordCacheScope.value ||
+      (fillingDefaultSubcategory && !hasRecordInput)
+    ) return;
+    hasRecordInput = true;
+    writeRecordFormCache(openRecordCacheKey, form);
+  },
+  { deep: true, flush: "sync" },
+);
 
 const formError = ref(""),
   confirmation = ref({
@@ -255,8 +329,14 @@ const subcategoryOptions = computed(() =>
   subcategoryListFor(recordForm.value.category, recordForm.value.type),
 );
 watch(subcategoryOptions, (options) => {
-  if (!recordForm.value.subcategory && options.length)
-    recordForm.value.subcategory = options[0];
+  if (modal.value !== "record" || !allowDefaultSubcategory || !options.length)
+    return;
+  allowDefaultSubcategory = false;
+  if (recordForm.value.subcategory) return;
+  // Loading a default alone should not cache an untouched form.
+  fillingDefaultSubcategory = true;
+  recordForm.value.subcategory = options[0];
+  fillingDefaultSubcategory = false;
 });
 
 const filterSubcategoryOptions = computed(() => {
@@ -337,15 +417,21 @@ async function loadRecordOptions() {
 }
 function setRecordCategory(value: string) {
   if (value === recordForm.value.category) return;
-  recordForm.value.category = value;
-  recordForm.value.subcategory =
-    subcategoryListFor(value, recordForm.value.type)[0] ?? "";
+  recordForm.value = {
+    ...recordForm.value,
+    category: value,
+    subcategory: subcategoryListFor(value, recordForm.value.type)[0] ?? "",
+  };
 }
-function setRecordType(type: string) {
-  recordForm.value.type = type;
-  recordForm.value.category = type === "income" ? "工资薪酬" : "餐饮美食";
-  recordForm.value.subcategory =
-    subcategoryListFor(recordForm.value.category, type)[0] ?? "";
+function setRecordType(type: RecordForm["type"]) {
+  if (type === recordForm.value.type) return;
+  const category = type === "income" ? "工资薪酬" : "餐饮美食";
+  recordForm.value = {
+    ...recordForm.value,
+    type,
+    category,
+    subcategory: subcategoryListFor(category, type)[0] ?? "",
+  };
 }
 function toast(message: string, error = false) {
   const id = ++toastId;
@@ -542,7 +628,9 @@ async function loadAnalysis() {
   try {
     const params = new URLSearchParams({
       period: period.value,
-      date: analysisDate.value,
+      date: period.value === "week"
+        ? analysisDate.value
+        : `${analysisDate.value.slice(0, 7)}-01`,
     });
     const allBooks = analysisScope.value === "all";
     if (!allBooks && memberFilter.value)
@@ -684,36 +772,47 @@ function defaultRecordDay() {
   return lastRecordedDay.value || shanghaiDay();
 }
 function openRecord(record?: LedgerRecord) {
-  if (readOnlyBook.value) return;
+  const scope = recordCacheScope.value;
+  if (!scope) return;
+  openRecordCacheKey = null;
+  const cached = record ? null : readRecordFormCache(scope);
+  hasRecordInput = cached !== null;
   void loadRecordOptions().catch((error) => toast(failure(error), true));
   editingRecord.value = record || null;
-  recordForm.value = record
-    ? {
-        type: record.type,
-        amount: (record.amountCents / 100).toFixed(2),
-        category: record.category,
-        subcategory:
-          record.subcategory ||
-          subcategoryListFor(record.category, record.type)[0] ||
-          "",
-        occurredAt: shanghaiDay(new Date(record.occurredAt)),
-        note: record.note,
-        paymentSource: record.paymentSource,
-      }
-    : {
-        type: "expense",
-        amount: "",
-        category: "餐饮美食",
-        subcategory: subcategoryListFor("餐饮美食", "expense")[0] || "",
-        occurredAt: defaultRecordDay(),
-        note: "",
-        paymentSource: "微信",
-      };
+  recordForm.value =
+    cached ??
+    (record
+      ? {
+          type: record.type,
+          amount: (record.amountCents / 100).toFixed(2),
+          category: record.category,
+          subcategory:
+            record.subcategory ||
+            subcategoryListFor(record.category, record.type)[0] ||
+            "",
+          occurredAt: shanghaiDay(new Date(record.occurredAt)),
+          note: record.note,
+          paymentSource: record.paymentSource,
+        }
+      : {
+          type: "expense",
+          amount: "",
+          category: "餐饮美食",
+          subcategory: subcategoryListFor("餐饮美食", "expense")[0] || "",
+          occurredAt: defaultRecordDay(),
+          note: "",
+          paymentSource: "微信",
+        });
+  allowDefaultSubcategory = !cached && !recordForm.value.subcategory;
+  openRecordCacheKey = record ? null : scope;
   formError.value = "";
   modal.value = "record";
 }
 async function saveRecord() {
-  if (readOnlyBook.value) return;
+  const scope = recordCacheScope.value;
+  if (!scope || modal.value !== "record") return;
+  const cacheKey = openRecordCacheKey;
+  const id = bookId.value;
   if (!recordForm.value.subcategory.trim()) {
     formError.value = "请选择或添加小分类";
     return;
@@ -729,8 +828,8 @@ async function saveRecord() {
          : isoShanghai(day),
     };
     await api(
-      `/books/${bookId.value}/records${editingRecord.value ? "/" + editingRecord.value.id : ""}`,
-      editingRecord.value ? "PATCH" : "POST",
+      `/books/${id}/records${previous ? "/" + previous.id : ""}`,
+      previous ? "PATCH" : "POST",
       {
         type: data.type,
         amountCents: data.amountCents,
@@ -741,10 +840,13 @@ async function saveRecord() {
         paymentSource: data.paymentSource.trim(),
       },
     );
-    lastRecordedDay.value = day;
-    modal.value = "";
-    toast(editingRecord.value ? "记录已更新" : "这一笔，记好了");
-    await Promise.all([loadRecords(), loadAnalysis()]);
+    if (cacheKey) writeRecordFormCache(cacheKey, null);
+    if (scope === recordCacheScope.value) {
+      lastRecordedDay.value = day;
+      modal.value = "";
+      await Promise.all([loadRecords(), loadAnalysis()]);
+    }
+    toast(previous ? "记录已更新" : "这一笔，记好了");
   });
 }
 function confirm(
@@ -1336,13 +1438,17 @@ onMounted(initialize);
                     全部账本
                   </button>
                 </div>
-                <label class="inline-label"
-                  >查看日期<input
-                    v-model="analysisDate"
-                    type="date"
-                    aria-label="分析日期"
-                    required /></label
-                ><span class="period-hint"
+                <label class="inline-label">
+                  {{ analysisPickerType === "week" ? "查看周" : "查看年月" }}
+                  <input
+                    :key="analysisPickerType"
+                    :type="analysisPickerType"
+                    :value="analysisPickerValue"
+                    :placeholder="analysisPickerType === 'week' ? 'YYYY-Www' : 'YYYY-MM'"
+                    @change="selectAnalysisPeriod"
+                    required
+                  />
+                </label><span class="period-hint"
                   >{{
                     analysisScope === "all"
                       ? "全部账本 · 仅统计我记录的收支 · "
@@ -1462,7 +1568,7 @@ onMounted(initialize);
                     <div class="section-head">
                       <div>
                         <h2>钱都花在哪里</h2>
-                        <p>支出大分类 · 共 {{ analysis.categories.length }} 类</p>
+                        <p>支出大分类 · 共 {{ analysis.categories.length }} 类 · 点击查看明细</p>
                       </div>
                       <CreditCard :size="20" class="muted" />
                     </div>
@@ -1483,45 +1589,43 @@ onMounted(initialize);
                         :key="c.category"
                         class="category-item"
                       >
-                        <div class="category-row">
-                          <span class="category-label"
-                            ><OptionIcon
-                              kind="expense"
-                              :name="c.category"
-                              :icon="recordIcon('expense', c.category)"
-                              :size="15"
-                            />{{ c.category }}</span
-                          ><strong>¥{{ money(c.amountCents) }}</strong>
-                        </div>
-                        <div class="category-track">
-                          <span
-                            :style="{
-                              width:
-                                (c.amountCents / analysis.expenseCents) * 100 +
-                                '%',
-                              background: categoryColor(c.category),
-                            }"
-                          ></span>
-                        </div>
-                        <div
-                          v-if="c.subcategories?.length"
-                          class="subcategory-list"
+                        <button
+                          type="button"
+                          class="category-detail-button"
+                          aria-haspopup="dialog"
+                          :aria-label="`查看${c.category}支出明细`"
+                          @click="selectedExpense = c"
                         >
-                          <span
+                          <span class="category-row">
+                            <span class="category-label"
+                              ><OptionIcon
+                                kind="expense"
+                                :name="c.category"
+                                :icon="recordIcon('expense', c.category)"
+                                :size="15"
+                              />{{ c.category }}</span
+                            ><span><strong>¥{{ money(c.amountCents) }}</strong><ChevronRight :size="14" /></span>
+                          </span>
+                          <span class="category-track">
+                            <span
+                              :style="{
+                                width: (c.amountCents / analysis.expenseCents) * 100 + '%',
+                                background: categoryColor(c.category),
+                              }"
+                            ></span>
+                          </span>
+                          <small>{{ c.count }} 笔 · {{ ((c.amountCents / analysis.expenseCents) * 100).toFixed(1) }}%</small>
+                        </button>
+                        <div v-if="c.subcategories?.length" class="subcategory-list">
+                          <button
                             v-for="sub in c.subcategories"
                             :key="sub.name"
-                            >{{ sub.name }} ¥{{ money(sub.amountCents) }}</span
-                          >
+                            type="button"
+                            aria-haspopup="dialog"
+                            :aria-label="`查看${c.category} · ${sub.name}支出明细`"
+                            @click="selectedExpense = { category: c.category, subcategory: sub.name, amountCents: sub.amountCents, count: sub.count }"
+                          >{{ sub.name }} ¥{{ money(sub.amountCents) }}</button>
                         </div>
-                        <small
-                          >{{ c.count }} 笔 ·
-                          {{
-                            (
-                              (c.amountCents / analysis.expenseCents) *
-                              100
-                            ).toFixed(1)
-                          }}%</small
-                        >
                       </div>
                     </div>
                   </section>
@@ -2364,6 +2468,20 @@ onMounted(initialize);
     :book-name="shareDialogBook.name"
     @close="shareDialogBookId = ''"
   />
+  <ExpenseDetailsDialog
+    v-if="selectedExpense && analysis && user"
+    :category="selectedExpense.category"
+    :subcategory="selectedExpense.subcategory"
+    :amount-cents="selectedExpense.amountCents"
+    :count="selectedExpense.count"
+    :from="analysis.from"
+    :to="analysis.to"
+    :books="expenseDetailBooks"
+    :all-books="analysisScope === 'all'"
+    :user-id="user.id"
+    :created-by="analysisScope === 'all' ? user.id : memberFilter"
+    @close="selectedExpense = null"
+  />
   <Modal
     v-if="modal"
     :title="
@@ -2448,6 +2566,7 @@ onMounted(initialize);
           <span>¥</span
           ><input
             v-model="recordForm.amount"
+            :disabled="busy"
             autofocus
             inputmode="decimal"
             placeholder="0.00"
@@ -2494,6 +2613,7 @@ onMounted(initialize);
         <label
           >时间<input
             v-model="recordForm.occurredAt"
+            :disabled="busy"
             type="date"
             required
         /></label>
@@ -2506,6 +2626,7 @@ onMounted(initialize);
         <span class="muted tiny">选填 · {{ recordForm.note.length }}/500</span
         ><textarea
           v-model="recordForm.note"
+          :disabled="busy"
           placeholder="为这笔记录留下一点生活的细节"
           maxlength="500"
           rows="3"
